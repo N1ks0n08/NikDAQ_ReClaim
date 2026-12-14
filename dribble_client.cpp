@@ -3,128 +3,123 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <cerrno>
-#include <csignal>
 #include <cstring>
 #include <cstdint>
 #include <iostream>
 
-int main() {
-    std::signal(SIGPIPE, SIG_IGN);
+constexpr uint16_t PORT       = 6969;
+constexpr size_t   HEADER_LEN = 2;
 
-    /*
-    const char* payload = "HELLO WORLD!";
-    uint16_t payload_len = uint16_t(strlen(payload));
-
-    uint8_t frame[65537];
-    frame[0] = uint8_t(payload_len >> 8);
-    frame[1] = uint8_t(payload_len);
-    memcpy(frame + 2, payload, payload_len);
-    ssize_t frame_len = 2 + payload_len;
-    */
-
-    // ---- build two frames into one send buffer ----
-    const char* messages[] = { "HELLO", "ABC" };
-    const int num_messages = 2;
-
-    uint8_t send_buf[65537 * 2];
-    ssize_t send_len = 0;
-
-    for (int m = 0; m < num_messages; m++) {
-        uint16_t plen = uint16_t(strlen(messages[m]));
-        send_buf[send_len++] = uint8_t(plen >> 8);
-        send_buf[send_len++] = uint8_t(plen);
-        memcpy(send_buf + send_len, messages[m], plen);
-        send_len += plen;
+// write all n bytes, handling partial writes and EINTR.
+static bool write_all(int fd, const uint8_t* data, size_t n) {
+    size_t total = 0;
+    while (total < n) {
+        ssize_t w;
+        do {
+            w = write(fd, data + total, n - total);
+        } while (w == -1 && errno == EINTR);
+        if (w == -1) {
+            std::cerr << "write: " << std::strerror(errno) << "\n";
+            return false;
+        }
+        total += static_cast<size_t>(w);
     }
+    return true;
+}
 
-    int client_socket_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (client_socket_fd == -1) {
-        std::cerr << "Error creating socket: " << strerror(errno) << std::endl;
+// send n bytes one at a time, 50ms apart, to force fragmentation.
+static bool write_dribbled(int fd, const uint8_t* data, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!write_all(fd, data + i, 1)) return false;
+        usleep(50000);
+    }
+    return true;
+}
+
+// [2-byte BE length][1-byte type][payload]; length counts type + payload.
+// returns bytes written to dst.
+static size_t build_frame(uint8_t* dst, uint8_t type,
+                          const char* payload, uint16_t payload_len) {
+    uint16_t frame_len = static_cast<uint16_t>(1 + payload_len);
+    dst[0] = static_cast<uint8_t>((frame_len >> 8) & 0xFF);
+    dst[1] = static_cast<uint8_t>(frame_len & 0xFF);
+    dst[2] = type;
+    std::memcpy(dst + 3, payload, payload_len);
+    return HEADER_LEN + frame_len;
+}
+
+int main(int argc, char** argv) {
+    const bool dribble = (argc > 1 && std::strcmp(argv[1], "--dribble") == 0);
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == -1) {
+        std::cerr << "socket: " << std::strerror(errno) << "\n";
         return 1;
     }
-    sockaddr_in client_socket_address;
-    memset(&client_socket_address, 0, sizeof(client_socket_address));
-    client_socket_address.sin_family = AF_INET;
-    client_socket_address.sin_port = htons(6969);
-    if (inet_pton(AF_INET, "127.0.0.1", &client_socket_address.sin_addr) != 1) {
-        std::cerr << "Invalid address" << std::endl;
+
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(PORT);
+    if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+        std::cerr << "inet_pton failed\n";
         return 1;
     }
 
-    if (connect(client_socket_fd, reinterpret_cast<sockaddr*>(&client_socket_address),
-                sizeof(client_socket_address)) == -1) {
-        std::cerr << "Error connecting: " << strerror(errno) << std::endl;
+    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == -1) {
+        std::cerr << "connect: " << std::strerror(errno) << "\n";
+        return 1;
+    }
+    std::cout << "connected (" << (dribble ? "dribbled" : "single write") << ")\n";
+
+    // ---- build two frames back to back ----
+    uint8_t buf[256];
+    size_t  total = 0;
+    total += build_frame(buf + total, 'U', "S24 GC",    6);
+    total += build_frame(buf + total, 'U', "1000 WINS", 9);
+
+    // ---- send ----
+    bool ok = dribble ? write_dribbled(fd, buf, total)
+                      : write_all(fd, buf, total);
+    if (!ok) {
+        std::cerr << "send failed\n";
+        close(fd);
         return 1;
     }
 
-    
-    // ---- WRITE: drain the whole frame ----
-    ssize_t total_written_bytes = 0;
-    while (total_written_bytes < send_len) {
-        ssize_t written;
+    // ---- read the echo back ----
+    uint8_t recv_buf[sizeof(buf)];
+    size_t  buf_bytes = 0;
+    bool    err = false;
+
+    while (buf_bytes < total) {
+        ssize_t n;
         do {
-            written = write(client_socket_fd, send_buf + total_written_bytes,
-                            send_len- total_written_bytes);
-        } while (written == -1 && errno == EINTR);
-        if (written == -1) {
-            std::cerr << "Error writing bytes: " << strerror(errno) << std::endl;
-            close(client_socket_fd);
-            return 1;
+            n = read(fd, recv_buf + buf_bytes, total - buf_bytes);
+        } while (n == -1 && errno == EINTR);
+
+        if (n > 0) {
+            buf_bytes += static_cast<size_t>(n);
+        } else if (n == 0) {
+            std::cerr << "server disconnected after " << buf_bytes
+                      << " of " << total << " bytes\n";
+            err = true;
+            break;
+        } else {
+            std::cerr << "read: " << std::strerror(errno) << "\n";
+            err = true;
+            break;
         }
-        total_written_bytes += written;
     }
 
-    /*
-    // ---- WRITE: dribble one byte at a time ----
-    for (ssize_t i = 0; i < send_len; i++) {
-        ssize_t written;
-        do {
-            written = write(client_socket_fd, send_buf + i, 1);
-        } while (written == -1 && errno == EINTR);
-        if (written == -1) {
-            std::cerr << "Error writing byte " << i << ": " << strerror(errno) << std::endl;
-            close(client_socket_fd);
-            return 1;
-        }
-        usleep(50000);   // 50ms between bytes
-    } */
-
-    // ---- READ: accumulate the echo until we have frame_len bytes ----
-    uint8_t reply[65537];
-    ssize_t reply_bytes = 0;
-    while (reply_bytes < send_len) {
-        ssize_t r;
-        do {
-            // TODO: read into reply at the right offset, with the right capacity.
-            //       Not (reply, frame_len) — that overwrites on a fragmented reply.
-            r = read(client_socket_fd, reply + reply_bytes, send_len - reply_bytes);
-        } while (r == -1 && errno == EINTR);
-
-        if (r == -1) {
-            std::cerr << "Error reading: " << strerror(errno) << std::endl;
-            close(client_socket_fd);
-            return 1;
-        }
-        if (r == 0) {
-            std::cerr << "Server closed before full reply ("
-                      << reply_bytes << " of " << send_len << ")" << std::endl;
-            close(client_socket_fd);
-            return 1;
-        }
-
-        // TODO: advance reply_bytes by what you just read.
-        reply_bytes += r;
-    }
-
-    // ---- VERIFY ----
-    // TODO: compare `frame` and `reply` over frame_len bytes; print PASS or FAIL.
-    if (reply_bytes == send_len && memcmp(send_buf, reply, send_len) == 0) {
-        std::cout << "PASS" << std::endl;
+    if (err) {
+        std::cout << "ERROR DURING READ/WRITE\n";
+    } else if (std::memcmp(buf, recv_buf, total) == 0) {
+        std::cout << "PASSED (" << total << " bytes)\n";
     } else {
-        std::cout << "FAIL" << std::endl;
+        std::cout << "FAILED: echo differs\n";
     }
 
-    close(client_socket_fd);
-    std::cout << "Finished 2 message coexist test!" << std::endl;
+    close(fd);
     return 0;
 }

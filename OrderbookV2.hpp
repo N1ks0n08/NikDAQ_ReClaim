@@ -135,7 +135,7 @@ struct PriceLevelArrayManager {
     }
 
     PriceLevel* best_bid() {
-        for (size_t i = price_level_array.size() - 1; i-- > 0; ) {
+        for (size_t i = price_level_array.size(); i-- > 0; ) {
             if (price_level_array[i].head != nullptr) {
                 if (price_level_array[i].head->side == 'B') {
                     return &price_level_array[i];

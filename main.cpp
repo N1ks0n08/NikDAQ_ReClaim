@@ -1,69 +1,51 @@
-#include "OrderbookV2.hpp"
-#include <iostream>
-#include <cassert>
-
-#define CHECK(cond) do { if (!(cond)) { \
-    std::cerr << "FAILED: " #cond "  (line " << __LINE__ << ")\n"; \
-    std::abort(); } } while (0)
+#include <sys/socket.h>   // socket(), bind(), listen(), accept()
+#include <netinet/in.h>   // sockaddr_in
+#include <arpa/inet.h>    // htons() (also pulls in inet-related decls)
+#include <unistd.h>       // read(), write(), close()
+#include <cerrno>         // errno
+#include <csignal>         // std::signal, SIGPIPE
+#include <cstring>        // strerror() — and now also memmove(), since that moved into main.cpp
+#include <cstdint>        // uint8_t, uint16_t, etc.
+#include <iostream>       // std::cerr, std::cout
 
 int main() {
-    {   // build chain + unlink MIDDLE
-        Order A{1,100,10,'S'}, B{2,100,10,'S'}, C{3,100,10,'S'};
-        PriceLevel lvl;
-        lvl.push_back(&A); lvl.push_back(&B); lvl.push_back(&C);
-        CHECK(lvl.head == &A);
-        CHECK(lvl.tail == &C);
-        CHECK(A.next == &B && B.prev == &A);
-        CHECK(B.next == &C && C.prev == &B);
-
-        lvl.unlink(&B);
-        CHECK(A.next == &C && C.prev == &A);
-        CHECK(lvl.head == &A && lvl.tail == &C);
-    }
-    {   // unlink HEAD
-        Order A{1,100,10,'S'}, B{2,100,10,'S'}, C{3,100,10,'S'};
-        PriceLevel lvl;
-        lvl.push_back(&A); lvl.push_back(&B); lvl.push_back(&C);
-        lvl.unlink(&A);
-        CHECK(lvl.head == &B);
-        CHECK(B.prev == nullptr);
-        CHECK(lvl.tail == &C);
-    }
-    {   // unlink TAIL
-        Order A{1,100,10,'S'}, B{2,100,10,'S'}, C{3,100,10,'S'};
-        PriceLevel lvl;
-        lvl.push_back(&A); lvl.push_back(&B); lvl.push_back(&C);
-        lvl.unlink(&C);
-        CHECK(lvl.tail == &B);
-        CHECK(B.next == nullptr);
-        CHECK(lvl.head == &A);
-    }
-    {   // unlink down to EMPTY
-        Order A{1,100,10,'S'};
-        PriceLevel lvl;
-        lvl.push_back(&A);
-        lvl.unlink(&A);
-        CHECK(lvl.head == nullptr);
-        CHECK(lvl.tail == nullptr);
+    // ignore SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+    // create server socket fd
+    int server_socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_socket_fd == -1) {
+        std::cerr << "Error creating server socket: " << strerror(errno) << std::endl;
+        return 1;
     }
 
-    std::cout << "PriceLevel tests: PASS\n";
-
-   {   // pool: allocate, deallocate, reuse, exhaustion
-        OrderPool pool(3);                  // tiny pool so we can drain it
-        Order* a = pool.allocate();
-        Order* b = pool.allocate();
-        Order* c = pool.allocate();
-        CHECK(a != nullptr && b != nullptr && c != nullptr);
-        CHECK(a != b && b != c);            // distinct slots
-        CHECK(pool.allocate() == nullptr);  // exhausted — 4th alloc fails
-
-        pool.deallocate(b);                 // return one
-        Order* d = pool.allocate();
-        CHECK(d == b);                      // LIFO: freed slot comes back first
+    int opt = 1;
+    if (setsockopt(server_socket_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
+        std::cerr << "Error setting sockopt: " << strerror(errno) << std::endl;
+        return 1;
     }
-    std::cout << "OrderPool tests: PASS\n";
 
+    // create address to bind server socket to
+    sockaddr_in server_socket_address;
+    memset(&server_socket_address, 0, sizeof(server_socket_address));
+    server_socket_address.sin_family = AF_INET;
+    server_socket_address.sin_port = htons(6969);
+    server_socket_address.sin_addr.s_addr = INADDR_ANY;
+
+    // bind server socket to address
+    if (bind(server_socket_fd, reinterpret_cast<sockaddr*>(&server_socket_address), sizeof(server_socket_address)) == -1) {
+        std::cerr << "Error binding socket to address: " << strerror(errno) << std::endl;
+        return 1;
+    }
+
+    // listen for traffic
+    if (listen(server_socket_fd, 5) == -1) {
+        std::cerr << "Error listeining on server socket: " << strerror(errno) << std::endl;
+        return 1;
+    }
+
+    while (true) {
+        
+    }
 
     return 0;
 }

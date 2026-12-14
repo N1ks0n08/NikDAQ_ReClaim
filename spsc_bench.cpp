@@ -3,6 +3,20 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <pthread.h>
+#include <sched.h>
+#include <vector>
+#include <algorithm>
+
+// Pin the calling thread to one logical CPU (Linux only)
+static void pin_to_core(int core) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(core, &set);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
+        std::cerr << "failed to pin to core " << core << "\n";
+    }
+}
 
 int main() {
     constexpr std::size_t N = 100'000'000;   // big enough for a stable timing
